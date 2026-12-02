@@ -1,4 +1,5 @@
 import './style.css';
+import { showEndgame, hideEndgame } from './endgame.js';
 import { CATEGORIES, YahtzeeGame, chooseYahtzeeCategory, chooseYahtzeeHolds, scoreCategory } from './yahtzee-engine.js';
 import { YahtzeeRenderer } from './renderer.js';
 import { TRAY_THEMES, loadThemePrefs, saveThemePrefs } from './themes.js';
@@ -6,6 +7,7 @@ import { TRAY_THEMES, loadThemePrefs, saveThemePrefs } from './themes.js';
 let prefs = loadThemePrefs();
 const game = new YahtzeeGame(true);
 let rolling = false;
+let endgameShown = false;
 
 const statusPill = document.getElementById('status-pill');
 const scorePill = document.getElementById('score-pill');
@@ -54,7 +56,24 @@ function render() {
 
   if (game.over) {
     statusPill.textContent = t0.total >= t1.total ? `🏆 You win ${t0.total}–${t1.total}!` : `AI wins ${t1.total}–${t0.total}`;
+    if (!endgameShown) {
+      endgameShown = true;
+      const humanWon = t0.total > t1.total;
+      const isDraw = t0.total === t1.total;
+      showEndgame({
+        container: document.getElementById('board').parentElement,
+        outcome: isDraw ? 'draw' : humanWon ? 'win' : 'loss',
+        title: isDraw ? 'Tie Game!' : humanWon ? 'You Win!' : 'AI Wins',
+        subtitle: isDraw ? 'Deadlocked on the scorecard.' : humanWon ? 'You topped the scorecard!' : 'The AI edged ahead.',
+        stats: [
+          { label: 'Your Score', value: String(t0.total) },
+          { label: 'AI Score', value: String(t1.total) },
+        ],
+        onPlayAgain: () => document.getElementById('btn-reset').click(),
+      });
+    }
   } else {
+    endgameShown = false;
     statusPill.textContent = game.turn === 0 ? `Your turn · ${game.rollsLeft} rolls left` : 'AI rolling…';
   }
   btnRoll.disabled = rolling || game.over || game.turn !== 0 || game.rollsLeft <= 0;
@@ -92,7 +111,7 @@ function render() {
 }
 
 btnRoll.addEventListener('click', doRoll);
-document.getElementById('btn-reset').addEventListener('click', () => { if (!rolling) { game.reset(true); renderer.syncDice(game.dice, game.held); render(); } });
+document.getElementById('btn-reset').addEventListener('click', () => { if (!rolling) { hideEndgame(document.getElementById('board').parentElement); endgameShown = false; game.reset(true); renderer.syncDice(game.dice, game.held); render(); } });
 window.addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); doRoll(); } });
 
 for (const t of TRAY_THEMES) {
