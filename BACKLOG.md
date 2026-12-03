@@ -5,4 +5,7 @@
 - **[Medium]** Online: reconnect/resume a dropped match (re-send full state).
 - **[Low]** Online: in-game chat / emotes, spectators, rematch with seat swap (loser or alternating starts first).
 - **[Low]** Online: opponent score preview / "thinking" indicator while the opponent holds dice.
+- **[Medium]** Online/LAN: installable offline build (PWA service worker) so a LAN game works without internet once the page is cached
+- **[Low]** Online/LAN: automatic nearby-player discovery via an optional tiny local relay app (browsers cannot broadcast or listen on LAN sockets)
+- **[Low]** Online/LAN: optional TURN/relay fallback when direct local candidates are blocked (mDNS-hiding or isolated Wi-Fi)
 - **[Low]** Official Joker (forced-category) rules after a bonus Yahtzee; the engine only awards the +100 bonus today.

@@ -1,7 +1,7 @@
 # Yahtzee 3D — Agent Guide
 - Stack: Three.js, Tailwind CSS v4, Vite, Node test runner (`npm test`), PeerJS (online mode only).
 - Files: `src/yahtzee-engine.js`, `src/renderer.js`, `src/themes.js`, `src/main.js`.
-- **Online (P2P)**: `src/p2p-core.js` (shared session/heartbeat/room codes), `src/p2p-ui.js` (shared panel), `src/online.js` (Yahtzee-specific payload validation/apply), `peerjs` dependency.
+- **Online (P2P)**: `src/p2p-core.js` (shared session/heartbeat/room codes), `src/p2p-ui.js` (shared panel + QR modal), `src/p2p-lan.js`/`src/qr.js`/`src/p2p-scan.js` (same-network mode, QR, camera scan), `qrcode-generator`+`jsqr` dependencies, `src/online.js` (Yahtzee-specific payload validation/apply), `peerjs` dependency.
 
 ## Common Commands
 ```bash
@@ -29,6 +29,9 @@ VITE_BASE=/yahtzee3d/ npm run build
 - Game over when both sheets are full; the endgame overlay is shown from the local player's perspective (`localOutcome`).
 - Test hook: opening the page with `?e2e` exposes `window.__gf3d = { p2p, game, getMode, getRole, roll, toggleHold, score, isBusy }`.
 - Unit tests: `tests/p2p-core.test.js` (fake network) and `tests/online.test.js`. Two-browser check: from the shell repo run `node e2e/p2p/yahtzee3d.mjs http://localhost:<port>/yahtzee3d/` against `VITE_BASE=/yahtzee3d/ npx vite preview --port <port> --strictPort` (needs `npm i` in `gamefix3d.github.io/e2e/p2p`).
+- **Same-network (LAN) mode + QR**: serverless WebRTC with `iceServers: []` (host candidates only) and a manual two-code exchange. `src/p2p-lan.js` (code format `GFO|GFA` + `z|r` + base64url of `gameId\n` + slimmed SDP, `LanLink`), `src/qr.js` (QR matrix/SVG/RGBA via `qrcode-generator`), `src/p2p-scan.js` (camera scanner; `jsqr` loaded lazily). `P2PSession` gained `hostLan()`, `joinLan(code)`, `submitLanAnswer(code)` → `{ok, error?}`, and snapshot fields `transport` (`internet|lan`), `lanStep`, `lanCode`; `join()` auto-routes LAN codes, and `readJoinCodeFromUrl` also reads `?lan=` so each game's existing `?join=` handler works unchanged. These files are identical across games; keep them game-agnostic.
+- UI hooks (`data-p2p`): `tab-net`, `tab-lan`, `host-lan`, `lan-qr`, `lan-copy-link`, `lan-copy-code`, `lan-answer-input`, `lan-scan-answer`, `lan-connect`, `lan-error`, `lan-join-input`, `lan-scan-join`, `lan-join`, `qr-net`, plus `qr-modal` (with `data-qr-payload`) / `qr-svg`. The QR modal closes on connect/leave/ESC and never blocks the board.
+- Tests: `tests/qr.test.js`, `tests/p2p-lan.test.js` (fake RTCPeerConnection pair). Browser check: `node e2e/p2p/lan.mjs <id> http://localhost:<port>/<id>/` from the shell repo (real Chrome pair, faked camera).
 
 ## Documentation Maintenance
 - See [FEATURES.md](./FEATURES.md) for all currently implemented features.
