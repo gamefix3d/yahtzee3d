@@ -1,8 +1,10 @@
 import './style.css';
+import './focus.js';
 import Peer from 'peerjs';
 import { P2PSession, readJoinCodeFromUrl } from './p2p-core.js';
 import { mountP2PPanel } from './p2p-ui.js';
 import { showEndgame, hideEndgame } from './endgame.js';
+import { sfx } from './sfx.js';
 import { CATEGORIES, YahtzeeGame, chooseYahtzeeCategory, chooseYahtzeeHolds, scoreCategory } from './yahtzee-engine.js';
 import { YahtzeeRenderer } from './renderer.js';
 import { applyRemote, buildHold, buildRoll, buildScore, localOutcome, roleLabel, startOnlineGame } from './online.js';
@@ -35,6 +37,14 @@ function showToast(msg) {
   toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2600);
 }
 
+// Scoring sound: Yahtzee -> chime+cash, zero -> bad, otherwise good (pitch rises with the points). `mine` softens the opponent's.
+function sfxScore(catId, value, mine = true) {
+  const v = mine ? 1 : 0.55;
+  if (catId === 'yahtzee' && value === 50) { sfx.play('chime', { vol: v }); sfx.play('cash', { vol: v, delay: 0.15 }); }
+  else if (value === 0) sfx.play('bad', { vol: v });
+  else sfx.play('good', { vol: v, rate: value >= 25 ? 1.15 : 1 });
+}
+
 const online = () => playMode === 'online';
 const oppName = () => (online() ? 'Opponent' : 'AI');
 const isMyTurn = () => !game.over && game.turn === 0 && (!online() || p2p.connected);
@@ -42,6 +52,7 @@ const isMyTurn = () => !game.over && game.turn === 0 && (!online() || p2p.connec
 const renderer = new YahtzeeRenderer(document.getElementById('board'), prefs, (idx) => {
   if (rolling || !isMyTurn()) return;
   if (game.toggleHold(idx)) {
+    sfx.play(game.held[idx] ? 'select' : 'deselect');
     renderer.syncDice(game.dice, game.held);
     if (online()) p2p.send('hold', buildHold(game));
   }
@@ -57,7 +68,9 @@ async function doRoll() {
   game.roll();
   if (online()) p2p.send('roll', buildRoll(game, heldBefore));
   render();
+  sfx.play('dice');
   await renderer.animateRoll(game.dice, game.held);
+  sfx.play('bounce', { vol: 0.5, rate: 1.1 });
   rolling = false;
   if (token !== epoch) renderer.syncDice(game.dice, game.held);
   render();
@@ -67,7 +80,9 @@ async function doRoll() {
 function scoreLocal(catId) {
   if (rolling || !isMyTurn()) return;
   const payload = online() ? buildScore(game, catId) : null;
+  const value = scoreCategory(catId, game.dice);
   if (!game.scoreTurn(catId)) return;
+  sfxScore(catId, value);
   if (payload) p2p.send('score', payload);
   renderer.syncDice(game.dice, game.held);
   render();
@@ -78,16 +93,21 @@ function scoreLocal(catId) {
 async function drainRemote() {
   while (remoteQueue.length && !rolling && online()) {
     const { t, d } = remoteQueue.shift();
+    const preValue = t === 'score' && d && d.category ? scoreCategory(d.category, game.dice) : null;
     const res = applyRemote(game, t, d);
     if (!res.ok) continue;
     if (res.type === 'roll') {
       const token = epoch;
       rolling = true;
       render();
+      sfx.play('dice');
       await renderer.animateRoll(game.dice, game.held);
+      sfx.play('bounce', { vol: 0.5, rate: 1.1 });
       rolling = false;
       if (token !== epoch) renderer.syncDice(game.dice, game.held);
     } else {
+      if (res.type === 'hold') sfx.play('click', { vol: 0.5 });
+      else if (res.type === 'score') { sfxScore(d.category, preValue, false); sfx.play('turn', { vol: 0.7, delay: 0.25 }); }
       renderer.syncDice(game.dice, game.held);
     }
     render();
@@ -100,11 +120,16 @@ async function runAITurn() {
   for (let r = 0; r < 3; r++) {
     game.roll();
     render();
+    sfx.play('dice', { vol: 0.8 });
     await renderer.animateRoll(game.dice, game.held);
+    sfx.play('bounce', { vol: 0.4, rate: 1.1 });
     if (r < 2) game.held = chooseYahtzeeHolds(game.dice);
   }
   const cat = chooseYahtzeeCategory(game, 1);
-  if (cat) game.scoreTurn(cat);
+  if (cat) {
+    const value = scoreCategory(cat, game.dice);
+    if (game.scoreTurn(cat)) { sfxScore(cat, value, false); if (!game.over) sfx.play('turn', { vol: 0.7, delay: 0.25 }); }
+  }
   rolling = false;
   render();
 }
@@ -162,6 +187,7 @@ function render() {
       const btn = document.createElement('button');
       btn.className = 'btn-primary btn-xs py-0.5 px-2 text-[11px]';
       btn.textContent = `+${preview}`;
+      btn.dataset.sfx = 'off';
       btn.addEventListener('click', () => scoreLocal(cat.id));
       right.appendChild(btn);
     } else {
@@ -172,6 +198,7 @@ function render() {
   }
 }
 
+btnRoll.dataset.sfx = 'off';
 btnRoll.addEventListener('click', doRoll);
 function startNewGame({ remote = false } = {}) {
   hideEndgame(document.getElementById('board').parentElement);
@@ -183,6 +210,7 @@ function startNewGame({ remote = false } = {}) {
   renderer.syncDice(game.dice, game.held);
   if (online() && !remote && p2p.connected) p2p.send('newgame', null);
   render();
+  if (!remote || online()) sfx.play('shuffle', { vol: 0.8 });
 }
 
 document.getElementById('btn-reset').addEventListener('click', () => { if (!rolling) startNewGame(); });
@@ -255,7 +283,7 @@ if (new URLSearchParams(window.location.search).has('e2e')) {
     getMode: () => playMode,
     getRole: () => myRole,
     roll: () => doRoll(),
-    toggleHold: (i) => { if (!rolling && isMyTurn() && game.toggleHold(i)) { renderer.syncDice(game.dice, game.held); p2p.send('hold', buildHold(game)); } },
+    toggleHold: (i) => { if (!rolling && isMyTurn() && game.toggleHold(i)) { sfx.play(game.held[i] ? 'select' : 'deselect'); renderer.syncDice(game.dice, game.held); p2p.send('hold', buildHold(game)); } },
     score: (c) => scoreLocal(c),
     isBusy: () => rolling,
   };
