@@ -1,13 +1,21 @@
 import './style.css';
+import Peer from 'peerjs';
+import { P2PSession, readJoinCodeFromUrl } from './p2p-core.js';
+import { mountP2PPanel } from './p2p-ui.js';
 import { showEndgame, hideEndgame } from './endgame.js';
 import { CATEGORIES, YahtzeeGame, chooseYahtzeeCategory, chooseYahtzeeHolds, scoreCategory } from './yahtzee-engine.js';
 import { YahtzeeRenderer } from './renderer.js';
+import { applyRemote, buildHold, buildRoll, buildScore, localOutcome, roleLabel, startOnlineGame } from './online.js';
 import { TRAY_THEMES, loadThemePrefs, saveThemePrefs } from './themes.js';
 
 let prefs = loadThemePrefs();
 const game = new YahtzeeGame(true);
 let rolling = false;
 let endgameShown = false;
+let playMode = 'ai'; // 'ai' | 'online'
+let myRole = 'host';
+let epoch = 0; // bumped on every (re)start so stale animations do not repaint old dice
+const remoteQueue = [];
 
 const statusPill = document.getElementById('status-pill');
 const scorePill = document.getElementById('score-pill');
@@ -16,21 +24,74 @@ const scorecardEl = document.getElementById('scorecard');
 const btnRoll = document.getElementById('btn-roll');
 const themeTray = document.getElementById('theme-tray');
 
+const p2p = new P2PSession({ gameId: 'yahtzee3d', PeerCtor: Peer });
+const p2pPanel = mountP2PPanel(document.getElementById('p2p-panel'), p2p, { roleHint: roleLabel });
+const toastEl = document.getElementById('toast');
+let toastTimer = null;
+function showToast(msg) {
+  toastEl.textContent = msg;
+  toastEl.classList.remove('hidden');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => toastEl.classList.add('hidden'), 2600);
+}
+
+const online = () => playMode === 'online';
+const oppName = () => (online() ? 'Opponent' : 'AI');
+const isMyTurn = () => !game.over && game.turn === 0 && (!online() || p2p.connected);
+
 const renderer = new YahtzeeRenderer(document.getElementById('board'), prefs, (idx) => {
-  if (rolling || game.turn !== 0) return;
-  if (game.toggleHold(idx)) { renderer.syncDice(game.dice, game.held); }
+  if (rolling || !isMyTurn()) return;
+  if (game.toggleHold(idx)) {
+    renderer.syncDice(game.dice, game.held);
+    if (online()) p2p.send('hold', buildHold(game));
+  }
 });
 renderer.renderLoop();
 window.addEventListener('resize', () => renderer.resize());
 
 async function doRoll() {
-  if (rolling || game.over || game.turn !== 0 || game.rollsLeft <= 0) return;
+  if (rolling || !isMyTurn() || game.rollsLeft <= 0) return;
+  const token = epoch;
+  const heldBefore = game.held.slice();
   rolling = true;
   game.roll();
+  if (online()) p2p.send('roll', buildRoll(game, heldBefore));
   render();
   await renderer.animateRoll(game.dice, game.held);
   rolling = false;
+  if (token !== epoch) renderer.syncDice(game.dice, game.held);
   render();
+  drainRemote();
+}
+
+function scoreLocal(catId) {
+  if (rolling || !isMyTurn()) return;
+  const payload = online() ? buildScore(game, catId) : null;
+  if (!game.scoreTurn(catId)) return;
+  if (payload) p2p.send('score', payload);
+  renderer.syncDice(game.dice, game.held);
+  render();
+  if (!online()) runAITurn();
+}
+
+// Remote messages run through the same render/animation path as local actions; queued while animating.
+async function drainRemote() {
+  while (remoteQueue.length && !rolling && online()) {
+    const { t, d } = remoteQueue.shift();
+    const res = applyRemote(game, t, d);
+    if (!res.ok) continue;
+    if (res.type === 'roll') {
+      const token = epoch;
+      rolling = true;
+      render();
+      await renderer.animateRoll(game.dice, game.held);
+      rolling = false;
+      if (token !== epoch) renderer.syncDice(game.dice, game.held);
+    } else {
+      renderer.syncDice(game.dice, game.held);
+    }
+    render();
+  }
 }
 
 async function runAITurn() {
@@ -51,38 +112,42 @@ async function runAITurn() {
 function render() {
   const t0 = game.getTotals(0);
   const t1 = game.getTotals(1);
-  scorePill.textContent = `You: ${t0.total} · AI: ${t1.total}`;
+  const opp = oppName();
+  scorePill.textContent = `You: ${t0.total} · ${opp}: ${t1.total}`;
   upperBonusEl.textContent = `Upper: ${t0.upper}/63 ${t0.upperBonus ? '✓+35' : '(+35)'}`;
 
   if (game.over) {
-    statusPill.textContent = t0.total >= t1.total ? `🏆 You win ${t0.total}–${t1.total}!` : `AI wins ${t1.total}–${t0.total}`;
+    const outcome = localOutcome(game);
+    statusPill.textContent = outcome === 'win' ? `🏆 You win ${t0.total}–${t1.total}!` : outcome === 'draw' ? `Tie ${t0.total}–${t1.total}` : `${opp} wins ${t1.total}–${t0.total}`;
     if (!endgameShown) {
       endgameShown = true;
-      const humanWon = t0.total > t1.total;
-      const isDraw = t0.total === t1.total;
       showEndgame({
         container: document.getElementById('board').parentElement,
-        outcome: isDraw ? 'draw' : humanWon ? 'win' : 'loss',
-        title: isDraw ? 'Tie Game!' : humanWon ? 'You Win!' : 'AI Wins',
-        subtitle: isDraw ? 'Deadlocked on the scorecard.' : humanWon ? 'You topped the scorecard!' : 'The AI edged ahead.',
+        outcome,
+        title: outcome === 'draw' ? 'Tie Game!' : outcome === 'win' ? 'You Win!' : `${opp} Wins`,
+        subtitle: outcome === 'draw' ? 'Deadlocked on the scorecard.' : outcome === 'win' ? 'You topped the scorecard!' : `${online() ? 'Your opponent' : 'The AI'} edged ahead.`,
         stats: [
           { label: 'Your Score', value: String(t0.total) },
-          { label: 'AI Score', value: String(t1.total) },
+          { label: `${opp} Score`, value: String(t1.total) },
         ],
         onPlayAgain: () => document.getElementById('btn-reset').click(),
       });
     }
   } else {
     endgameShown = false;
-    statusPill.textContent = game.turn === 0 ? `Your turn · ${game.rollsLeft} rolls left` : 'AI rolling…';
+    if (online() && !p2p.connected) {
+      statusPill.textContent = p2p.state === 'closed' || p2p.state === 'error' ? 'Disconnected — host or join again' : 'Online — host or join a game';
+    } else {
+      statusPill.textContent = game.turn === 0 ? `Your turn · ${game.rollsLeft} rolls left` : `${opp} rolling…`;
+    }
   }
-  btnRoll.disabled = rolling || game.over || game.turn !== 0 || game.rollsLeft <= 0;
+  btnRoll.disabled = rolling || !isMyTurn() || game.rollsLeft <= 0;
 
   scorecardEl.innerHTML = '';
   for (const cat of CATEGORIES) {
     const val0 = game.scores[0][cat.id];
     const val1 = game.scores[1][cat.id];
-    const preview = val0 === undefined && game.turn === 0 && game.hasRolledThisTurn ? scoreCategory(cat.id, game.dice) : null;
+    const preview = val0 === undefined && isMyTurn() && game.hasRolledThisTurn ? scoreCategory(cat.id, game.dice) : null;
 
     const row = document.createElement('div');
     row.className = 'flex items-center justify-between rounded-lg bg-white/5 px-2.5 py-1';
@@ -92,18 +157,15 @@ function render() {
     right.className = 'flex items-center gap-2 mono';
 
     if (val0 !== undefined) {
-      right.innerHTML = `<span class="text-emerald-300 font-bold">${val0}</span><span class="text-zinc-500 text-[10px]">AI:${val1 ?? '—'}</span>`;
+      right.innerHTML = `<span class="text-emerald-300 font-bold">${val0}</span><span class="text-zinc-500 text-[10px]">${opp}:${val1 ?? '—'}</span>`;
     } else if (preview !== null) {
       const btn = document.createElement('button');
       btn.className = 'btn-primary btn-xs py-0.5 px-2 text-[11px]';
       btn.textContent = `+${preview}`;
-      btn.addEventListener('click', () => {
-        if (rolling) return;
-        if (game.scoreTurn(cat.id)) { render(); runAITurn(); }
-      });
+      btn.addEventListener('click', () => scoreLocal(cat.id));
       right.appendChild(btn);
     } else {
-      right.innerHTML = `<span class="text-zinc-500">—</span><span class="text-zinc-500 text-[10px]">AI:${val1 ?? '—'}</span>`;
+      right.innerHTML = `<span class="text-zinc-500">—</span><span class="text-zinc-500 text-[10px]">${opp}:${val1 ?? '—'}</span>`;
     }
     row.append(left, right);
     scorecardEl.appendChild(row);
@@ -111,7 +173,19 @@ function render() {
 }
 
 btnRoll.addEventListener('click', doRoll);
-document.getElementById('btn-reset').addEventListener('click', () => { if (!rolling) { hideEndgame(document.getElementById('board').parentElement); endgameShown = false; game.reset(true); renderer.syncDice(game.dice, game.held); render(); } });
+function startNewGame({ remote = false } = {}) {
+  hideEndgame(document.getElementById('board').parentElement);
+  endgameShown = false;
+  epoch++;
+  remoteQueue.length = 0;
+  if (online()) startOnlineGame(game, myRole);
+  else game.reset(true);
+  renderer.syncDice(game.dice, game.held);
+  if (online() && !remote && p2p.connected) p2p.send('newgame', null);
+  render();
+}
+
+document.getElementById('btn-reset').addEventListener('click', () => { if (!rolling) startNewGame(); });
 window.addEventListener('keydown', (e) => { if (e.code === 'Space') { e.preventDefault(); doRoll(); } });
 
 for (const t of TRAY_THEMES) {
@@ -129,5 +203,66 @@ for (const tab of document.querySelectorAll('[data-tab]')) {
   });
 }
 
+// Online (P2P) session
+p2p.on('connect', ({ role }) => {
+  myRole = role;
+  rolling = false;
+  startNewGame({ remote: true });
+  showToast(role === 'host' ? 'Connected — you roll first' : 'Connected — your opponent rolls first');
+});
+p2p.on('message', ({ t, d }) => {
+  if (!online()) return;
+  if (t === 'newgame') {
+    startNewGame({ remote: true });
+    showToast('Opponent started a new game');
+  } else if (t === 'roll' || t === 'hold' || t === 'score') {
+    remoteQueue.push({ t, d });
+    drainRemote();
+  }
+});
+p2p.on('disconnect', ({ reason }) => {
+  if (online() && reason !== 'local') showToast('Opponent disconnected');
+  remoteQueue.length = 0;
+  render();
+});
+p2p.on('state', () => { if (online()) render(); });
+
+const modeAiBtn = document.getElementById('mode-ai');
+const modeP2pBtn = document.getElementById('mode-p2p');
+function setPlayMode(mode) {
+  if (mode === playMode) return;
+  if (rolling) { showToast('Wait for the current roll to finish'); return; }
+  if (playMode === 'online' && p2p.active) p2p.close();
+  playMode = mode;
+  modeAiBtn.setAttribute('aria-pressed', String(mode === 'ai'));
+  modeP2pBtn.setAttribute('aria-pressed', String(mode === 'online'));
+  p2pPanel.setVisible(mode === 'online');
+  myRole = 'host';
+  startNewGame({ remote: true });
+  showToast(mode === 'online' ? 'Online mode — host a game or join with a code' : 'Switched to vs AI');
+}
+modeAiBtn.addEventListener('click', () => setPlayMode('ai'));
+modeP2pBtn.addEventListener('click', () => setPlayMode('online'));
+
 renderer.syncDice(game.dice, game.held);
 render();
+
+// Automation hook used by end-to-end tests (only active with ?e2e in the URL).
+if (new URLSearchParams(window.location.search).has('e2e')) {
+  window.__gf3d = {
+    p2p,
+    game,
+    getMode: () => playMode,
+    getRole: () => myRole,
+    roll: () => doRoll(),
+    toggleHold: (i) => { if (!rolling && isMyTurn() && game.toggleHold(i)) { renderer.syncDice(game.dice, game.held); p2p.send('hold', buildHold(game)); } },
+    score: (c) => scoreLocal(c),
+    isBusy: () => rolling,
+  };
+}
+
+const initialJoinCode = readJoinCodeFromUrl(window.location.search);
+if (initialJoinCode) {
+  setPlayMode('online');
+  p2p.join(initialJoinCode);
+}
